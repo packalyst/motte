@@ -682,7 +682,7 @@
                   <span class="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{t.name}</span>
                   <!-- phone: the on/off switch beside the name -->
                   <span class="sm:hidden" onclick={(e) => e.stopPropagation()} role="presentation">
-                    <Checkbox variant="switch" controlled checked={!!t.enabled} disabled={busy} aria-label={`${t.name} on`} onchange={(e) => setEnabled(t, e.target.checked)} />
+                    <Checkbox variant="switch" controlled checked={!!t.enabled} disabled={busy} aria-label={`${t.enabled ? 'Turn off' : 'Turn on'} ${t.name}`} onchange={() => setEnabled(t, !t.enabled)} />
                   </span>
                   <!-- phone: details toggle + edit/delete (⋯) as one group -->
                   <div class="kt-btn-group sm:hidden" onclick={(e) => e.stopPropagation()} role="presentation">
@@ -727,7 +727,7 @@
             </div>
             <!-- desktop: the on/off switch, then edit, delete and the open/close toggle as one group -->
             <span class="hidden shrink-0 sm:inline-flex" onclick={(e) => e.stopPropagation()} role="presentation">
-              <Checkbox variant="switch" controlled checked={!!t.enabled} disabled={busy} aria-label={`${t.name} on`} onchange={(e) => setEnabled(t, e.target.checked)} />
+              <Checkbox variant="switch" controlled checked={!!t.enabled} disabled={busy} aria-label={`${t.enabled ? 'Turn off' : 'Turn on'} ${t.name}`} onchange={() => setEnabled(t, !t.enabled)} />
             </span>
             <div class="kt-btn-group hidden shrink-0 sm:flex" onclick={(e) => e.stopPropagation()} role="presentation">
               <Button variant="outline" size="xs" icon="pencil" tooltip="Edit tunnel" aria-label="Edit tunnel" onclick={() => openEdit(i)} />
