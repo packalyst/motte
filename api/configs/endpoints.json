@@ -1550,7 +1550,7 @@
             "POST"
           ],
           "handler": "Start",
-          "description": "Start (or create) the turbotunnels container"
+          "description": "Turn every tunnel on"
         },
         {
           "path": "/stop",
@@ -1558,7 +1558,15 @@
             "POST"
           ],
           "handler": "Stop",
-          "description": "Stop the turbotunnels container"
+          "description": "Turn every tunnel off (proxy ports, rotation links and webhooks)"
+        },
+        {
+          "path": "/enabled",
+          "methods": [
+            "POST"
+          ],
+          "handler": "SetEnabled",
+          "description": "Turn one tunnel on or off"
         },
         {
           "path": "/restart",
@@ -1566,7 +1574,7 @@
             "POST"
           ],
           "handler": "Restart",
-          "description": "Restart the turbotunnels container"
+          "description": "Recreate the proxy container from the saved tunnels"
         }
       ]
     },

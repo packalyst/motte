@@ -42,15 +42,25 @@ func TestDirectEntranceServesOnlyRelayAndTriggers(t *testing.T) {
 		return string(b)
 	}
 	sslRouters, manage := read("traefik/dynamic-ssl-routers.yml.template"), read("manage.sh")
+	dir := t.TempDir()
+	if err := GenerateProxyTriggerRoute(dir, "proxy.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	triggers, err := os.ReadFile(filepath.Join(dir, proxyTriggerRouteFile))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	got := routersOn(sslRouters, "direct")
-	for name, block := range routersOn(manage, "direct") {
-		got[name] = block
+	for _, text := range []string{manage, string(triggers)} {
+		for name, block := range routersOn(text, "direct") {
+			got[name] = block
+		}
 	}
 	want := map[string]string{
 		"derp-secure":         "rule: \"Host(`${SSL_DOMAIN}`) && PathPrefix(`/derp`)\"",
 		"direct-drop":         "- sentinel_drop",
-		"proxy-rotate-secure": "rule: \"Host(`${PROXY_DOMAIN}`) && (PathPrefix(`/api/restart`) || PathPrefix(`/api/hook`))\"",
+		"proxy-rotate-secure": "rule: \"Host(`proxy.example.com`) && (PathPrefix(`/api/restart`) || PathPrefix(`/api/hook`))\"",
 	}
 	for name, block := range got {
 		if w, ok := want[name]; !ok {
@@ -67,6 +77,11 @@ func TestDirectEntranceServesOnlyRelayAndTriggers(t *testing.T) {
 	if strings.Contains(read("traefik/dynamic.yml.template"), "- direct\n") {
 		t.Error("the base config must put nothing on the direct entrance")
 	}
+	// The panel writes the proxy domain's triggers only while a tunnel needs them; a copy in the
+	// generated base config would serve them always.
+	if strings.Contains(manage, "proxy-rotate-secure") || strings.Contains(sslRouters, "proxy-rotate-secure") {
+		t.Error("the proxy domain's trigger router must come only from the panel")
+	}
 
 	static := manage[strings.Index(manage, "# Traefik Static Configuration (SSL enabled)"):]
 	static = static[:strings.Index(static, "\nEOF\n")]
@@ -81,5 +96,30 @@ func TestDirectEntranceServesOnlyRelayAndTriggers(t *testing.T) {
 	}
 	if strings.Count(static, "asDefault: true") != 2 {
 		t.Errorf("only web and websecure may be default entrances:\n%s", static)
+	}
+}
+
+// The trigger route is written only for a valid host name (it lands in a Host() rule), and its
+// removal is idempotent.
+func TestProxyTriggerRouteFile(t *testing.T) {
+	dir := t.TempDir()
+	for _, bad := range []string{"", "proxy", "proxy.example.com`) || PathPrefix(`/", "proxy.example.com\n"} {
+		if err := GenerateProxyTriggerRoute(dir, bad); err == nil {
+			t.Errorf("domain %q accepted", bad)
+		}
+	}
+	if files, _ := filepath.Glob(filepath.Join(dir, "*")); len(files) != 0 {
+		t.Fatalf("a refused domain left %v", files)
+	}
+	if err := GenerateProxyTriggerRoute(dir, "proxy.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := RemoveProxyTriggerRoute(dir); err != nil {
+			t.Fatalf("remove %d: %v", i+1, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, proxyTriggerRouteFile)); !os.IsNotExist(err) {
+		t.Fatalf("route still there: %v", err)
 	}
 }

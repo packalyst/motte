@@ -16,14 +16,18 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"api/internal/firewall"
 	"api/internal/helper"
+	"api/internal/traefik"
 )
 
 // ContainerName is the fixed name of the turbotunnels container.
@@ -34,7 +38,7 @@ const ContainerName = "turbotunnels"
 // edited a tunnel but haven't restarted yet" drift.
 const labelConfigHash = "turbotunnels.config_hash"
 
-// mu serializes create/start/stop so concurrent clicks can't race.
+// mu serializes every change to the saved tunnels and the container, so concurrent clicks can't race.
 var mu sync.Mutex
 
 // Status is the lifecycle state reported to the UI.
@@ -46,7 +50,7 @@ type Status struct {
 	LastCheck   time.Time    `json:"lastCheck"`
 	Error       string       `json:"error,omitempty"`
 	Tunnels     []TunnelInfo `json:"tunnels"` // configured proxies + example commands
-	Drift       bool         `json:"drift"`   // saved config differs from what's running
+	Drift       bool         `json:"drift"`   // the running proxy is out of date: saved tunnels or image changed
 }
 
 // imageName returns the locally-built image name. docker-compose tags built images as
@@ -89,57 +93,113 @@ func GetStatus() Status {
 	}
 	status.Tunnels = tunnelInfos(cfg)
 
-	tj, _ := cfg.tunnelsJSON()
-	savedHash := configHash(tj)
-
-	resp, err := helper.DockerRequest("GET", "/containers/"+ContainerName+"/json", nil)
+	tj, err := cfg.tunnelsJSON()
 	if err != nil {
 		status.Status = "error"
-		status.Error = "Docker API error: " + err.Error()
+		status.Error = "Failed to encode tunnels"
 		return status
+	}
+	st, err := inspectContainer()
+	if err != nil {
+		status.Status = "error"
+		status.Error = err.Error()
+		return status
+	}
+	if !st.exists {
+		return status // not created yet (or no tunnel is on) — a normal state, not an error
+	}
+
+	status.Exists = true
+	status.ContainerUp = st.running
+	switch {
+	case st.restarting:
+		status.Status = "error"
+		status.Error = "The proxy keeps restarting: check its logs."
+	case st.running:
+		status.Status = "running"
+	default:
+		status.Status = "stopped"
+	}
+	// Out of date: the saved tunnels changed, or the image was rebuilt since the container was made.
+	img, imgErr := currentImageID()
+	status.Drift = st.hash != configHash(tj) || (imgErr == nil && st.imageID != img)
+	return status
+}
+
+// containerState is what the panel reads back from the turbotunnels container.
+type containerState struct {
+	exists, running, restarting bool
+	hash                        string // the config hash label it was created with
+	imageID                     string // the image it runs
+}
+
+// inspectContainer reads the container's state; a missing container is not an error.
+func inspectContainer() (containerState, error) {
+	resp, err := helper.DockerRequest("GET", "/containers/"+ContainerName+"/json", nil)
+	if err != nil {
+		return containerState{}, fmt.Errorf("Docker API error: %v", err)
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode == http.StatusNotFound {
-		return status // not created yet — a normal state, not an error
+		return containerState{}, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		status.Status = "error"
-		body, _ := io.ReadAll(resp.Body)
-		status.Error = fmt.Sprintf("Docker API status %d: %s", resp.StatusCode, string(body))
-		return status
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return containerState{}, fmt.Errorf("Docker API status %d: %s", resp.StatusCode, string(body))
 	}
-
 	var info struct {
+		Image string `json:"Image"`
 		State struct {
-			Running bool `json:"Running"`
+			Running    bool `json:"Running"`
+			Restarting bool `json:"Restarting"`
 		} `json:"State"`
 		Config struct {
 			Labels map[string]string `json:"Labels"`
 		} `json:"Config"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
-		status.Status = "error"
-		status.Error = "Failed to parse container info"
-		return status
+		return containerState{}, fmt.Errorf("failed to parse container info")
 	}
-
-	status.Exists = true
-	status.ContainerUp = info.State.Running
-	if info.State.Running {
-		status.Status = "running"
-	} else {
-		status.Status = "stopped"
-	}
-	status.Drift = info.Config.Labels[labelConfigHash] != savedHash
-	return status
+	return containerState{
+		exists:     true,
+		running:    info.State.Running,
+		restarting: info.State.Restarting,
+		hash:       info.Config.Labels[labelConfigHash],
+		imageID:    info.Image,
+	}, nil
 }
 
-// Start (re)creates the container from the current saved config and starts it,
-// then reconciles the firewall so the tunnels' ports are allowed. It always
-// recreates so a plain start can never run stale ports/config or bind to a
-// vpn-network ID that no longer exists.
-func Start() error {
+// currentImageID returns the ID of the locally-built image a new container would run.
+func currentImageID() (string, error) {
+	resp, err := helper.DockerRequest("GET", "/images/"+imageName()+"/json", nil)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("image lookup: status %d", resp.StatusCode)
+	}
+	var img struct {
+		ID string `json:"Id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&img); err != nil || img.ID == "" {
+		return "", fmt.Errorf("image lookup: unreadable answer")
+	}
+	return img.ID, nil
+}
+
+// SetEnabled turns one tunnel on or off and applies it at once.
+func SetEnabled(id string, on bool) error {
+	return setEnabled(func(t Tunnel) bool { return t.ID == id }, on)
+}
+
+// SetAllEnabled turns every tunnel on or off and applies it at once.
+func SetAllEnabled(on bool) error {
+	return setEnabled(func(Tunnel) bool { return true }, on)
+}
+
+// setEnabled turns the tunnels match picks on or off, saves, and applies the result.
+func setEnabled(match func(Tunnel) bool, on bool) error {
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -150,50 +210,188 @@ func Start() error {
 	if len(cfg.Tunnels) == 0 {
 		return fmt.Errorf("no tunnels configured — add a tunnel first")
 	}
+	found := false
+	for i := range cfg.Tunnels {
+		if match(cfg.Tunnels[i]) {
+			cfg.Tunnels[i].Enabled = on
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("no such tunnel")
+	}
+	if err := SaveConfig(cfg); err != nil {
+		return err
+	}
+	return apply(cfg, false)
+}
 
+// SaveEdited stores a config edited in the UI. Whether a tunnel is on is never taken from the
+// edit: it keeps its saved state, and a new tunnel starts off. The proxy container is not
+// recreated (the UI offers a restart, see Status.Drift), but the proxy domain's trigger route
+// follows at once, so a trigger removed from a turned-on tunnel stops being routed.
+func SaveEdited(cfg Config) error {
+	mu.Lock()
+	defer mu.Unlock()
+
+	saved, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	on := make(map[string]bool, len(saved.Tunnels))
+	for _, t := range saved.Tunnels {
+		on[t.ID] = t.Enabled
+	}
+	for i := range cfg.Tunnels {
+		cfg.Tunnels[i].Enabled = on[cfg.Tunnels[i].ID]
+	}
+	if err := SaveConfig(cfg); err != nil {
+		return err
+	}
+	return applyTriggerRoute(cfg)
+}
+
+// QuickDeploy creates one direct tunnel with generated credentials on the first free port,
+// turned on, when there is no tunnel yet, and applies the config.
+func QuickDeploy() error {
+	mu.Lock()
+	defer mu.Unlock()
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	if len(cfg.Tunnels) == 0 {
+		user, pass := GenCredentials()
+		cfg.Tunnels = []Tunnel{{
+			ID:        newTunnelID(),
+			Name:      "Quick proxy",
+			Enabled:   true,
+			Listeners: []Listener{{Protocol: "http", Port: firstFreePort(3128)}},
+			User:      user,
+			Pass:      pass,
+		}}
+		if err := SaveConfig(cfg); err != nil {
+			return err
+		}
+	}
+	return apply(cfg, false)
+}
+
+// Restart recreates the container from the saved config (picking up edited tunnels and a
+// rebuilt image), or removes it when no tunnel is on.
+func Restart() error {
+	mu.Lock()
+	defer mu.Unlock()
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	return apply(cfg, true)
+}
+
+// Reconcile brings the container and the trigger route in line with the saved config, without
+// recreating a container that already matches. Run once when the api starts.
+func Reconcile() {
+	mu.Lock()
+	defer mu.Unlock()
+
+	cfg, err := LoadConfig()
+	if err == nil {
+		err = apply(cfg, false)
+	}
+	if err != nil {
+		log.Printf("turbotunnels: reconcile: %v", err)
+	}
+}
+
+// apply makes the running state match cfg (the caller holds mu): the container runs exactly
+// the turned-on tunnels' listeners, or does not exist when none has any; the proxy domain's
+// trigger route exists only while a turned-on tunnel has a trigger. force recreates a running
+// container even when it already matches. The firewall is resynced whatever happens, so a
+// failure never leaves a removed container's ports listed.
+func apply(cfg Config, force bool) error {
+	defer reconcileFirewall()
+	routeErr := applyTriggerRoute(cfg)
+	return errors.Join(applyContainer(cfg, force), routeErr)
+}
+
+// applyContainer is apply's container half.
+func applyContainer(cfg Config, force bool) error {
+	if len(cfg.listenPorts()) == 0 {
+		return removeIfExists()
+	}
+	if !force {
+		tj, err := cfg.tunnelsJSON()
+		if err != nil {
+			return fmt.Errorf("failed to encode tunnels: %w", err)
+		}
+		if st, err := inspectContainer(); err == nil && st.running && !st.restarting && st.hash == configHash(tj) {
+			return nil // already runs exactly this config
+		}
+	}
 	if err := removeIfExists(); err != nil {
 		return err
 	}
 	if err := createContainer(cfg); err != nil {
 		return err
 	}
-
-	startResp, err := helper.DockerRequest("POST", "/containers/"+ContainerName+"/start", nil)
-	if err != nil {
-		return fmt.Errorf("failed to start container: %v", err)
+	if err := startContainer(); err != nil {
+		// Never leave a created-but-not-started container behind.
+		if rmErr := removeIfExists(); rmErr != nil {
+			log.Printf("turbotunnels: removing the container that failed to start: %v", rmErr)
+		}
+		return err
 	}
-	defer startResp.Body.Close()
-	if startResp.StatusCode != http.StatusNoContent && startResp.StatusCode != http.StatusNotModified {
-		body, _ := io.ReadAll(startResp.Body)
-		return fmt.Errorf("failed to start container (status %d): %s", startResp.StatusCode, string(body))
-	}
-
-	reconcileFirewall()
 	return nil
 }
 
-// removeIfExists force-removes any existing container so the next create binds
-// to the current network and publishes the current ports. turbotunnels is
-// stateless, so this is always safe.
+// applyTriggerRoute writes the proxy domain's trigger route while a turned-on tunnel has a
+// trigger (and HTTPS with a proxy domain is set up), and removes it otherwise, so the proxy
+// domain then drops every path.
+func applyTriggerRoute(cfg Config) error {
+	dir := helper.TraefikConfigDir()
+	domain := strings.TrimSpace(helper.GetEnvOptional("PROXY_DOMAIN", ""))
+	if domain == "" || !helper.SSLEnabled() || !cfg.servesTriggers() {
+		return traefik.RemoveProxyTriggerRoute(dir)
+	}
+	return traefik.GenerateProxyTriggerRoute(dir, domain)
+}
+
+// removeIfExists force-removes the container; a missing one is fine. turbotunnels is
+// stateless, so this is always safe. A removal Docker refuses is an error: the caller
+// must not report the proxy as gone while it still runs.
 func removeIfExists() error {
-	resp, err := helper.DockerRequest("GET", "/containers/"+ContainerName+"/json", nil)
+	resp, err := helper.DockerRequest("DELETE", "/containers/"+ContainerName+"?force=true", nil)
 	if err != nil {
-		return fmt.Errorf("docker API error: %v", err)
+		return fmt.Errorf("failed to remove the proxy container: %v", err)
 	}
-	notFound := resp.StatusCode == http.StatusNotFound
-	resp.Body.Close()
-	if notFound {
-		return nil
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("failed to remove the proxy container (status %d): %s", resp.StatusCode, string(body))
 	}
-	if rm, _ := helper.DockerRequest("DELETE", "/containers/"+ContainerName+"?force=true", nil); rm != nil {
-		rm.Body.Close()
+	return nil
+}
+
+// startContainer starts the created container.
+func startContainer() error {
+	resp, err := helper.DockerRequest("POST", "/containers/"+ContainerName+"/start", nil)
+	if err != nil {
+		return fmt.Errorf("failed to start container: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("failed to start container (status %d): %s", resp.StatusCode, string(body))
 	}
 	return nil
 }
 
 // createContainer creates the turbotunnels container from the locally-built
-// image, publishing each tunnel's listen port on 0.0.0.0 and injecting the
-// tunnel set as TUNNELS_JSON.
+// image, publishing each turned-on tunnel's listen port on 0.0.0.0 and injecting
+// those tunnels as TUNNELS_JSON.
 func createContainer(cfg Config) error {
 	tunnelsJSON, err := cfg.tunnelsJSON()
 	if err != nil {
@@ -205,9 +403,9 @@ func createContainer(cfg Config) error {
 	for _, port := range cfg.listenPorts() {
 		key := portString(port)
 		exposed[key] = struct{}{}
-		// Bind on all interfaces (0.0.0.0). Every tunnel is auth-protected, its
-		// port is allow-listed in the firewall on start, and brute-force is
-		// handled by the turbotunnels jail.
+		// Bind on all interfaces (0.0.0.0). Every tunnel is auth-protected, only
+		// turned-on tunnels are published, and brute-force is handled by the
+		// turbotunnels jail.
 		bindings[key] = []map[string]string{{"HostPort": fmt.Sprintf("%d", port)}}
 	}
 
@@ -258,32 +456,6 @@ func createContainer(cfg Config) error {
 		return fmt.Errorf("failed to create container (status %d): %s", createResp.StatusCode, string(respBody))
 	}
 	return nil
-}
-
-// Stop removes the container and reconciles the firewall so the now-unused ports
-// stop being allowed. It force-removes rather than leaving a stopped container
-// behind: turbotunnels is stateless (all config lives encrypted in the DB and is
-// re-injected at create time) and Start() always recreates from scratch, so a
-// stopped container would only be leftover cruft on the Docker page — never
-// reused. This mirrors the vpn-router, which also removes rather than stops.
-func Stop() error {
-	mu.Lock()
-	defer mu.Unlock()
-
-	if err := removeIfExists(); err != nil {
-		return fmt.Errorf("failed to remove container: %v", err)
-	}
-
-	reconcileFirewall()
-	return nil
-}
-
-// Restart recreates the container with the current saved config (picking up any
-// edited tunnels/ports) and starts it. Start already recreates from the current
-// config, so a restart is just a start; kept as a separate verb for a clear UI
-// action.
-func Restart() error {
-	return Start()
 }
 
 // reconcileFirewall resyncs Docker-published ports into the firewall and

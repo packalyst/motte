@@ -98,9 +98,11 @@ func (s *Service) handleRotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Only turned-on tunnels: the rotation link of a tunnel that is off answers like a wrong key.
 	var target *Tunnel
-	for i := range cfg.Tunnels {
-		t := &cfg.Tunnels[i]
+	tunnels := cfg.served()
+	for i := range tunnels {
+		t := &tunnels[i]
 		if t.RotateKey != "" && subtle.ConstantTimeCompare([]byte(t.RotateKey), []byte(key)) == 1 {
 			target = t
 			break

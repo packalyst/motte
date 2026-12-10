@@ -29,6 +29,7 @@ func (s *Service) Handlers() router.ServiceHandlers {
 		"Start":          s.handleStart,
 		"Stop":           s.handleStop,
 		"Restart":        s.handleRestart,
+		"SetEnabled":     s.handleSetEnabled,
 	}
 }
 
@@ -86,7 +87,8 @@ func (s *Service) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 
 // handleSaveConfig validates and persists the configuration. It does NOT
 // restart the container — the UI asks the user to restart to apply, and the
-// status drift flag reflects the pending change.
+// status drift flag reflects the pending change. Whether a tunnel is on is
+// changed only by SetEnabled (see SaveEdited).
 func (s *Service) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	var cfg Config
 	if !router.DecodeJSONOrError(w, r, &cfg) {
@@ -106,7 +108,7 @@ func (s *Service) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 			ensureWebhookSecrets(&t.Webhooks[j])
 		}
 	}
-	if err := SaveConfig(cfg); err != nil {
+	if err := SaveEdited(cfg); err != nil {
 		router.JSONError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -121,56 +123,41 @@ func (s *Service) handleGenCredentials(w http.ResponseWriter, r *http.Request) {
 	router.JSON(w, map[string]string{"user": user, "pass": pass})
 }
 
-// handleQuickDeploy is the one-click "direct proxy on this server" path: if no
-// tunnels exist yet it creates a single direct tunnel with auto-generated
-// credentials on the first free port, then starts the container.
+// handleQuickDeploy is the one-click "direct proxy on this server" path (see QuickDeploy).
 func (s *Service) handleQuickDeploy(w http.ResponseWriter, r *http.Request) {
-	cfg, err := LoadConfig()
-	if err != nil {
-		router.JSONError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if len(cfg.Tunnels) == 0 {
-		user, pass := GenCredentials()
-		cfg.Tunnels = []Tunnel{{
-			ID:        newTunnelID(),
-			Name:      "Quick proxy",
-			Listeners: []Listener{{Protocol: "http", Port: firstFreePort(3128)}},
-			User:      user,
-			Pass:      pass,
-		}}
-		if err := SaveConfig(cfg); err != nil {
-			router.JSONError(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-	}
-	if err := Start(); err != nil {
-		log.Printf("turbotunnels quick-deploy start error: %v", err)
-		router.JSONError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	router.JSON(w, GetStatus())
+	s.lifecycle(w, "quick deploy", QuickDeploy)
 }
 
+// handleStart turns every tunnel on.
 func (s *Service) handleStart(w http.ResponseWriter, r *http.Request) {
-	if err := Start(); err != nil {
-		log.Printf("turbotunnels start error: %v", err)
-		router.JSONError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	router.JSON(w, GetStatus())
+	s.lifecycle(w, "start", func() error { return SetAllEnabled(true) })
 }
 
+// handleStop turns every tunnel off: no proxy port, rotation link or webhook is served.
 func (s *Service) handleStop(w http.ResponseWriter, r *http.Request) {
-	if err := Stop(); err != nil {
-		router.JSONError(w, err.Error(), http.StatusInternalServerError)
+	s.lifecycle(w, "stop", func() error { return SetAllEnabled(false) })
+}
+
+// handleSetEnabled turns one tunnel on or off.
+func (s *Service) handleSetEnabled(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID      string `json:"id"`
+		Enabled bool   `json:"enabled"`
+	}
+	if !router.DecodeJSONOrError(w, r, &req) {
 		return
 	}
-	router.JSON(w, GetStatus())
+	s.lifecycle(w, "set enabled", func() error { return SetEnabled(req.ID, req.Enabled) })
 }
 
 func (s *Service) handleRestart(w http.ResponseWriter, r *http.Request) {
-	if err := Restart(); err != nil {
+	s.lifecycle(w, "restart", Restart)
+}
+
+// lifecycle runs one change to the tunnels and answers with the resulting status.
+func (s *Service) lifecycle(w http.ResponseWriter, action string, run func() error) {
+	if err := run(); err != nil {
+		log.Printf("turbotunnels %s: %v", action, err)
 		router.JSONError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

@@ -41,11 +41,13 @@ func (s *Service) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Find the webhook whose full key set matches the path tail. The keys are
 	// joined with "/" and compared in constant time, which enforces the exact
-	// count AND every key at once with no early-exit leak.
+	// count AND every key at once with no early-exit leak. Only turned-on tunnels
+	// are searched: a webhook of a tunnel that is off answers like a wrong key.
 	var target *Webhook
-	for ti := range cfg.Tunnels {
-		for wi := range cfg.Tunnels[ti].Webhooks {
-			wh := &cfg.Tunnels[ti].Webhooks[wi]
+	tunnels := cfg.served()
+	for ti := range tunnels {
+		for wi := range tunnels[ti].Webhooks {
+			wh := &tunnels[ti].Webhooks[wi]
 			if len(wh.Keys) == 0 {
 				continue
 			}

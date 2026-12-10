@@ -1462,20 +1462,66 @@ func GenerateFleetRoute(configDir, domain string, apiPort string, fwBlockEnabled
 	sb.WriteString("  services:\n    fleet-install-api:\n      loadBalancer:\n        servers:\n")
 	sb.WriteString(fmt.Sprintf("          - url: \"http://host.docker.internal:%s\"\n", apiPort))
 
-	path := filepath.Join(configDir, fleetRouteFile)
-	if err := os.WriteFile(path, []byte(sb.String()), 0644); err != nil {
-		return fmt.Errorf("write fleet route: %w", err)
+	if err := writeRouteFile(configDir, fleetRouteFile, sb.String()); err != nil {
+		return err
 	}
-	log.Printf("traefik: wrote fleet install route -> %s (Host %s, fw_block=%v)", path, domain, fwBlockEnabled)
+	log.Printf("traefik: wrote fleet install route (Host %s, fw_block=%v)", domain, fwBlockEnabled)
 	return nil
 }
 
 // RemoveFleetRoute deletes the fleet install route file (listener turned off / no domain).
 // A missing file is not an error.
-func RemoveFleetRoute(configDir string) error {
-	path := filepath.Join(configDir, fleetRouteFile)
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove fleet route: %w", err)
+func RemoveFleetRoute(configDir string) error { return removeRouteFile(configDir, fleetRouteFile) }
+
+// proxyTriggerRouteFile is the dynamic config file for the proxy domain's public triggers.
+const proxyTriggerRouteFile = "proxy-triggers.yml"
+
+// GenerateProxyTriggerRoute writes the route that serves the proxy domain's public triggers
+// (/api/restart and /api/hook) over HTTPS, with the domain's own Let's Encrypt certificate, on
+// the normal and the direct entrance (callers reach the proxy domain directly, never through
+// Cloudflare). The panel writes it only while a turned-on tunnel has a trigger; without it the
+// proxy domain's drop routers (core.yml) silently drop every path. Invalid domain => error (the
+// value is written into a Host() rule).
+func GenerateProxyTriggerRoute(configDir, domain string) error {
+	if !hostnameRe.MatchString(domain) {
+		return fmt.Errorf("invalid proxy domain %q", domain)
+	}
+	var sb strings.Builder
+	sb.WriteString("# Proxy domain triggers (rotation + webhooks) - Auto-generated, do not edit manually\n\n")
+	sb.WriteString("http:\n  routers:\n")
+	sb.WriteString("    proxy-rotate-secure:\n")
+	sb.WriteString(fmt.Sprintf("      rule: \"Host(`%s`) && (PathPrefix(`/api/restart`) || PathPrefix(`/api/hook`))\"\n", domain))
+	sb.WriteString("      service: unified-api@file\n")
+	sb.WriteString("      priority: 100\n") // above the proxy domain's drop routers (50)
+	sb.WriteString("      middlewares:\n        - security-headers@file\n")
+	sb.WriteString("      entryPoints:\n        - websecure\n        - direct\n")
+	sb.WriteString("      tls:\n        certResolver: letsencrypt\n        domains:\n")
+	sb.WriteString(fmt.Sprintf("          - main: \"%s\"\n", domain))
+	if err := writeRouteFile(configDir, proxyTriggerRouteFile, sb.String()); err != nil {
+		return err
+	}
+	log.Printf("traefik: wrote proxy trigger route (Host %s)", domain)
+	return nil
+}
+
+// RemoveProxyTriggerRoute deletes the proxy domain's trigger route, so every path on it is
+// dropped. A missing file is not an error.
+func RemoveProxyTriggerRoute(configDir string) error {
+	return removeRouteFile(configDir, proxyTriggerRouteFile)
+}
+
+// writeRouteFile writes one of the panel's own dynamic config files whole.
+func writeRouteFile(configDir, name, content string) error {
+	if err := os.WriteFile(filepath.Join(configDir, name), []byte(content), 0644); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
+	}
+	return nil
+}
+
+// removeRouteFile deletes one of the panel's own dynamic config files; a missing file is fine.
+func removeRouteFile(configDir, name string) error {
+	if err := os.Remove(filepath.Join(configDir, name)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove %s: %w", name, err)
 	}
 	return nil
 }

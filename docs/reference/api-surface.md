@@ -151,11 +151,17 @@ separate mTLS listener, not `/api` (see below and [fleet-agent.md](fleet-agent.m
 ### turbotunnels — `/api/turbotunnels` (+ public triggers)
 Optional forward-proxy container control: `GET /status|stats|overview|config`,
 `PUT /config`, `POST /test`, `POST /credentials`, `POST /quick-deploy`,
-`POST /start|stop|restart`. Two **public** trigger groups authenticated by
-per-key secrets in the path (registered as separate services `rotate` +
-`webhook`): `GET|POST /api/restart/{key}` (tunnel rotation) and
+`POST /start|stop` (turn every tunnel on/off), `POST /enabled` (`{id, enabled}`:
+one tunnel), `POST /restart` (recreate the proxy from the saved tunnels). A
+tunnel serves nothing until it is turned on; a config save never changes that.
+Two **public** trigger groups authenticated by per-key secrets in the path
+(registered as separate services `rotate` + `webhook`):
+`GET|POST /api/restart/{key}` (tunnel rotation) and
 `GET|POST /api/hook/{keys...}` (webhook pass-through, catch-all path). Both
-bypass session auth by design.
+bypass session auth by design, and answer only for turned-on tunnels (a tunnel
+that is off answers like a wrong key). On the proxy domain they are routed only
+while a turned-on tunnel has a trigger (`traefik/dynamic/proxy-triggers.yml`,
+written by the panel); otherwise every path there is dropped.
 
 ### settings — `/api/settings`
 Key-value settings store: `GET /settings` (read), `POST /settings`

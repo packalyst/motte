@@ -133,6 +133,7 @@ services:
     environment:
       # Security
       - ENCRYPTION_SECRET=${ENCRYPTION_SECRET}
+      - SSL_ENABLED=${SSL_ENABLED:-false}
       - SSL_DOMAIN=${SSL_DOMAIN}
       - BEHIND_CLOUDFLARE=${BEHIND_CLOUDFLARE:-false}
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-${TRAEFIK_CONTAINER_IP}}

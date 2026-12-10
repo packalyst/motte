@@ -17,7 +17,7 @@ func (s *Service) ApplyInstallRoute() error {
 	domain := s.sslDomain
 	s.mu.Unlock()
 
-	dir := helper.GetEnvOptional("TRAEFIK_CONFIG", "/traefik/dynamic")
+	dir := helper.TraefikConfigDir()
 	// No domain (bare IP) or listener off ⇒ no public 443 install route. On a bare IP
 	// there is no trusted cert for a clean download, so the route simply doesn't exist.
 	if !enabled || domain == "" {

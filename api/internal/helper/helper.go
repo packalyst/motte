@@ -134,6 +134,15 @@ func APIPort() (int, bool) { return envPort("API_PORT") }
 // Cloudflare. It is published on loopback only, so nobody reaches it directly.
 func TraefikDirectPort() (int, bool) { return envPort("TRAEFIK_DIRECT_PORT") }
 
+// TraefikConfigDir is the folder of Traefik's dynamic config files that the panel writes (TRAEFIK_CONFIG).
+func TraefikConfigDir() string { return GetEnvOptional("TRAEFIK_CONFIG", "/traefik/dynamic") }
+
+// SSLEnabled reports whether Traefik serves HTTPS with Let's Encrypt (SSL_ENABLED=true and an SSL_DOMAIN):
+// only then does it have the letsencrypt resolver and the direct entrance that panel-written routes use.
+func SSLEnabled() bool {
+	return os.Getenv("SSL_ENABLED") == "true" && strings.TrimSpace(os.Getenv("SSL_DOMAIN")) != ""
+}
+
 // AlwaysPrivatePort reports whether a port must never be reachable from the internet, whatever
 // its stored scope: the panel API (API_PORT, plain HTTP). Browsers reach it through Traefik on
 // 80/443, which is where VPN-only, rate limits and the block list apply; Traefik, the server

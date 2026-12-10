@@ -41,6 +41,10 @@
 
   const running = $derived(status?.status === 'running')
   const drift = $derived(status?.drift === true)
+  const anyOn = $derived(config.tunnels.some((t) => t.enabled))
+  const allOn = $derived(config.tunnels.length > 0 && config.tunnels.every((t) => t.enabled))
+  // A tunnel is served when it is on and, if it has proxy ports, the proxy runs.
+  const serving = (t) => t.enabled && (!(t.listeners || []).length || running)
   // Merge the running display info (host, example command) into each config
   // tunnel by id, so the card can show a copy-paste command when running.
   const infoById = $derived(
@@ -233,13 +237,36 @@
     }
   }
 
-  const start = () => lifecycle('start', 'Proxy started')
-  const stop = () => lifecycle('stop', 'Proxy stopped')
-  async function restart() {
-    // With no tunnels there is nothing to run — stop instead of a doomed
-    // restart (the backend rejects starting with zero tunnels).
-    if (config.tunnels.length === 0) return stop()
-    return lifecycle('restart', 'Proxy restarted')
+  // Start all / Stop all turn every tunnel on or off; the reloaded config shows the switches.
+  async function setAll(on) {
+    await lifecycle(on ? 'start' : 'stop', on ? 'All tunnels on' : 'All tunnels off')
+    await loadConfig()
+  }
+  // Restart recreates the proxy from the saved tunnels (or removes it when none is on).
+  const restart = () => lifecycle('restart', 'Proxy restarted')
+
+  // Turn one tunnel on or off. With proxy ports and a running proxy, that recreates it, which
+  // drops active connections: say so first.
+  async function setEnabled(t, on) {
+    if ((t.listeners || []).length && running) {
+      const ok = await confirm({
+        title: on ? `Turn "${t.name}" on?` : `Turn "${t.name}" off?`,
+        message: 'The proxy restarts to apply this and briefly drops active connections.',
+        confirmText: on ? 'Turn on' : 'Turn off',
+      })
+      if (!ok) return
+    }
+    busy = true
+    try {
+      status = await apiPost('/api/turbotunnels/enabled', { id: t.id, enabled: on })
+      await loadConfig()
+      toast(on ? `${t.name} is on` : `${t.name} is off`, 'success')
+    } catch (e) {
+      toast('Failed: ' + e.message, 'error')
+      await loadStatus()
+    } finally {
+      busy = false
+    }
   }
 
   async function quickDeploy() {
@@ -414,12 +441,12 @@
       status = await apiPut('/api/turbotunnels/config', next)
       await loadConfig() // pull back with server-assigned IDs
       showModal = false
-      toast(modalMode === 'create' ? 'Tunnel added' : 'Tunnel updated', 'success')
+      toast(modalMode === 'create' ? 'Tunnel added: turn it on to serve it' : 'Tunnel updated', 'success')
       const applied = await maybeOfferRestart()
-      // Test-on-add: once the proxy is running, verify each of its listeners.
+      // Test-on-save: once the proxy runs the new config, verify each listener of a tunnel that is on.
       if (applied) {
         const saved = config.tunnels.find((x) => x.name === built.name)
-        if (saved) for (const l of saved.listeners || []) testTunnel(saved, l)
+        if (saved?.enabled) for (const l of saved.listeners || []) testTunnel(saved, l)
       }
     } catch (e) {
       // Validation errors come back as the message — show them inline.
@@ -434,7 +461,7 @@
     const confirmed = await confirm({
       title: 'Delete tunnel',
       message: `Delete "${t.name}" (${(t.listeners || []).map((l) => `${l.protocol}:${l.port}`).join(', ')})?`,
-      description: 'These proxies will stop being served after a restart.',
+      description: 'Its rotation link and webhooks stop at once; its proxy ports after a restart.',
     })
     if (!confirmed) return
     setConfirmLoading(true)
@@ -451,12 +478,12 @@
     }
   }
 
-  // After a config change, if the proxy is running the change isn't live until
-  // a restart — offer it explicitly so the user understands connections drop.
+  // After a config change, if the running proxy no longer matches it the change isn't
+  // live until a restart — offer it explicitly so the user understands connections drop.
   // Returns true if the proxy ended up (re)started with the new config.
   async function maybeOfferRestart() {
-    if (!running) return false
-    // No tunnels left → the running proxy has nothing to serve; offer to stop.
+    if (!running || !drift) return false
+    // No tunnels left → the running proxy has nothing to serve; a restart removes it.
     if (config.tunnels.length === 0) {
       const ok = await confirm({
         title: 'Stop the proxy?',
@@ -465,7 +492,7 @@
         confirmText: 'Stop now',
         cancelText: 'Later',
       })
-      if (ok) await stop()
+      if (ok) await restart()
       return false
     }
     const ok = await confirm({
@@ -546,15 +573,18 @@
   <InfoCard
     icon="arrows-right-left"
     title="Tunnels"
-    description="Authenticated HTTP forward proxies. Direct tunnels exit from this server; chained tunnels forward through another proxy. Config is stored encrypted and applied by (re)starting the proxy."
+    description="Authenticated HTTP forward proxies. Direct tunnels exit from this server; chained tunnels forward through another proxy. A tunnel serves nothing (proxy ports, rotation link, webhooks) until you turn it on."
     descriptionClass="hidden sm:block"
   >
     <div class="kt-btn-group shrink-0 self-center">
       {#if running}
         <Button variant="secondary" icon="refresh" onclick={restart} disabled={busy}>Restart</Button>
-        <Button variant="destructive" icon="player-stop" onclick={stop} disabled={busy}>Stop</Button>
-      {:else}
-        <Button variant="secondary" icon="play" onclick={start} disabled={busy || config.tunnels.length === 0}>Start</Button>
+      {/if}
+      {#if !allOn}
+        <Button variant="secondary" icon="play" onclick={() => setAll(true)} disabled={busy || config.tunnels.length === 0}>Start all</Button>
+      {/if}
+      {#if anyOn}
+        <Button variant="destructive" icon="player-stop" onclick={() => setAll(false)} disabled={busy}>Stop all</Button>
       {/if}
       <Button variant="outline" icon="file-text" onclick={openLogs}>Logs</Button>
     </div>
@@ -570,7 +600,7 @@
           <!-- state: at the row's end on a phone, beside the title from sm up -->
           {#if status}<span class="ml-auto sm:ml-0"><Badge variant={proxyState.variant} size="sm"><span class="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-current"></span>{proxyState.label}</Badge></span>{/if}
         </div>
-        <div class="panel-sub">{config.tunnels.length} tunnel{config.tunnels.length === 1 ? '' : 's'}<span class="hidden sm:inline">{' · '}applied when the proxy (re)starts</span></div>
+        <div class="panel-sub">{config.tunnels.filter((t) => t.enabled).length} of {config.tunnels.length} tunnel{config.tunnels.length === 1 ? '' : 's'} on</div>
       </div>
     </div>
 
@@ -580,7 +610,7 @@
     {#if drift && running}
       <div class="mt-3 flex items-center gap-3 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-sm">
         <Icon name="alert-triangle" size={16} class="shrink-0 text-warning" />
-        <span class="flex-1">Saved changes aren't live yet: restart to apply.</span>
+        <span class="flex-1">The running proxy is out of date (saved changes or a new image): restart to apply.</span>
         <Button size="sm" variant="secondary" icon="refresh" onclick={restart} disabled={busy}>Restart</Button>
       </div>
     {/if}
@@ -642,14 +672,18 @@
           >
             <div class="flex min-w-0 flex-1 items-center gap-3 sm:basis-64">
               <!-- the tile is desktop only; a phone shows the status dot by the name -->
-              <span class="relative hidden h-9 w-9 shrink-0 place-items-center rounded-lg sm:grid {running ? 'bg-success/10 text-success' : 'bg-muted text-muted-foreground'}">
+              <span class="relative hidden h-9 w-9 shrink-0 place-items-center rounded-lg sm:grid {serving(t) ? 'bg-success/10 text-success' : 'bg-muted text-muted-foreground'}">
                 <Icon name="arrows-right-left" size={16} />
-                <span class="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-card {running ? 'bg-success' : 'bg-muted-foreground/50'}" title={running ? 'Serving' : 'Proxy not running'}></span>
+                <span class="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-card {serving(t) ? 'bg-success' : 'bg-muted-foreground/50'}" title={serving(t) ? 'Serving' : t.enabled ? 'Proxy not running' : 'Off'}></span>
               </span>
               <div class="min-w-0 flex-1">
                 <div class="relative flex items-center gap-2">
-                  <span class="h-2 w-2 shrink-0 rounded-full sm:hidden {running ? 'bg-success' : 'bg-muted-foreground/50'}" title={running ? 'Serving' : 'Proxy not running'}></span>
+                  <span class="h-2 w-2 shrink-0 rounded-full sm:hidden {serving(t) ? 'bg-success' : 'bg-muted-foreground/50'}" title={serving(t) ? 'Serving' : t.enabled ? 'Proxy not running' : 'Off'}></span>
                   <span class="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{t.name}</span>
+                  <!-- phone: the on/off switch beside the name -->
+                  <span class="sm:hidden" onclick={(e) => e.stopPropagation()} role="presentation">
+                    <Checkbox variant="switch" controlled checked={!!t.enabled} disabled={busy} aria-label={`${t.name} on`} onchange={(e) => setEnabled(t, e.target.checked)} />
+                  </span>
                   <!-- phone: details toggle + edit/delete (⋯) as one group -->
                   <div class="kt-btn-group sm:hidden" onclick={(e) => e.stopPropagation()} role="presentation">
                     <Button variant="outline" size="xs" aria-expanded={isOpen} onclick={() => toggleExpand(t.id)}>
@@ -691,7 +725,10 @@
               {/if}
             </div>
             </div>
-            <!-- desktop: edit, delete and the open/close toggle as one group -->
+            <!-- desktop: the on/off switch, then edit, delete and the open/close toggle as one group -->
+            <span class="hidden shrink-0 sm:inline-flex" onclick={(e) => e.stopPropagation()} role="presentation">
+              <Checkbox variant="switch" controlled checked={!!t.enabled} disabled={busy} aria-label={`${t.name} on`} onchange={(e) => setEnabled(t, e.target.checked)} />
+            </span>
             <div class="kt-btn-group hidden shrink-0 sm:flex" onclick={(e) => e.stopPropagation()} role="presentation">
               <Button variant="outline" size="xs" icon="pencil" tooltip="Edit tunnel" aria-label="Edit tunnel" onclick={() => openEdit(i)} />
               <Button variant="outline" size="xs" icon="trash" class="text-destructive hover:bg-destructive/10" tooltip="Delete tunnel" aria-label="Delete tunnel" onclick={() => deleteTunnel(i)} />
@@ -721,7 +758,7 @@
                         {/if}
                       </div>
                       <Button size="xs" variant="outline" icon="activity" onclick={() => testTunnel(t, l)}
-                        disabled={!running || tr?.testing} title={running ? 'Test' : 'Start the proxy to test'}>
+                        disabled={!serving(t) || tr?.testing} title={serving(t) ? 'Test' : 'Turn the tunnel on to test'}>
                         {tr?.testing ? '...' : 'Test'}
                       </Button>
                     </div>

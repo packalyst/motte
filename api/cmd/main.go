@@ -410,6 +410,9 @@ func main() {
 		// file (ban brute-forcers), authenticated connections → the logs table
 		// (shown on the Logs page).
 		turbotunnels.StartLogStreamer()
+		// Match the proxy container and the proxy domain's trigger route to the saved
+		// tunnels (only turned-on ones are served); in the background, it talks to Docker.
+		go turbotunnels.Reconcile()
 		log.Println("Turbotunnels service registered")
 	}
 

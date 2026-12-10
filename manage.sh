@@ -21,6 +21,8 @@ NC='\033[0m' # No Color
 # `migrate` / `install-service` commands and install.sh.
 INSTALL_DIR="/opt/motte"
 PROJECT_NAME="motte"
+# The tunnels proxy container's fixed name (the panel creates it, not compose).
+TURBOTUNNELS_NAME="turbotunnels"
 SYSTEMD_UNIT="/etc/systemd/system/motte.service"
 CLI_WRAPPER="/usr/local/bin/motte"
 
@@ -1171,7 +1173,7 @@ remove_motte_state() {
 
     echo -e "${YELLOW}Removing containers, images and data volumes...${NC}"
     docker compose --profile vpn-router --profile turbotunnels down -v --rmi all --remove-orphans || true
-    docker rm -f "${VPN_ROUTER_NAME:-vpn-router}" "${COMPOSE_PROJECT_NAME:-$PROJECT_NAME}-turbotunnels" >/dev/null 2>&1 || true
+    docker rm -f "${VPN_ROUTER_NAME:-vpn-router}" "$TURBOTUNNELS_NAME" >/dev/null 2>&1 || true
 
     echo -e "${YELLOW}Removing generated configs and service data...${NC}"
     rm -f headscale/config/config.yaml headscale/config/acl.json traefik/traefik.yml traefik/acme.json \
@@ -3135,34 +3137,18 @@ if [ -f "traefik/dynamic.yml.template" ]; then
         # Read SSL routers template and substitute variables
         SSL_ROUTERS=$(envsubst < traefik/dynamic-ssl-routers.yml.template)
 
-        # When a proxy domain is configured, expose ONLY its triggers (/api/restart,
-        # /api/hook) on it over HTTPS, with its own Let's Encrypt cert, also on the
-        # direct entrance (callers reach the proxy domain directly, never through
-        # Cloudflare). The proxy ports are reached directly, not through Traefik; the
-        # rest of the panel API stays on SSL_DOMAIN. Skipped entirely when
-        # PROXY_DOMAIN is empty, so the generated config is unchanged.
+        # When a proxy domain is configured, it serves nothing of its own: every path is
+        # dropped. The panel adds its triggers (/api/restart, /api/hook) in their own file
+        # (proxy-triggers.yml) only while a turned-on tunnel has one. The proxy ports are
+        # reached directly, not through Traefik. Skipped entirely when PROXY_DOMAIN is
+        # empty, so the generated config is unchanged.
         if [ -n "${PROXY_DOMAIN:-}" ]; then
             PROXY_ROUTER=$(PROXY_DOMAIN="$PROXY_DOMAIN" envsubst '${PROXY_DOMAIN}' <<'YAML'
 
-    # Proxy domain - public triggers only (rotation + webhooks), over HTTPS
-    proxy-rotate-secure:
-      rule: "Host(`${PROXY_DOMAIN}`) && (PathPrefix(`/api/restart`) || PathPrefix(`/api/hook`))"
-      service: unified-api
-      priority: 100
-      middlewares:
-        - security-headers
-      entryPoints:
-        - websecure
-        - direct
-      tls:
-        certResolver: letsencrypt
-        domains:
-          - main: "${PROXY_DOMAIN}"
-
-    # Proxy domain - drop every other path (HTTPS). Priority 50: below the rotation
-    # router (100) so /api/restart still works, above the generic catch-all (1) so
-    # the proxy host never serves the panel. sentinel_drop silently closes the
-    # connection.
+    # Proxy domain - drop every path (HTTPS). Priority 50: below the panel's trigger
+    # router (100), above the generic catch-all (1) so the proxy host never serves the
+    # panel. It also obtains the domain's certificate. sentinel_drop silently closes
+    # the connection.
     proxy-drop-secure:
       rule: "Host(`${PROXY_DOMAIN}`)"
       service: unified-api
@@ -3300,7 +3286,7 @@ echo ""
 echo -e "${YELLOW}Building optional add-on images (turbotunnels, vpn-router)...${NC}"
 if docker compose --profile turbotunnels --profile vpn-router build turbotunnels vpn-router; then
     echo -e "${GREEN}✓ Add-on images built${NC}"
-    if docker ps --format '{{.Names}}' | grep -Eq '^(turbotunnels|vpn-router)$'; then
+    if docker ps --format '{{.Names}}' | grep -Eq "^(${TURBOTUNNELS_NAME}|vpn-router)\$"; then
         echo -e "${CYAN}  Note: restart running add-ons from the panel (Tunnels / VPN Router) to apply the new image.${NC}"
     fi
 else

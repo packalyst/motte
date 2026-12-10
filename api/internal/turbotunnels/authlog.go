@@ -1,9 +1,8 @@
 package turbotunnels
 
 import (
-	"bufio"
-	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -11,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"api/internal/database"
@@ -39,8 +39,10 @@ func AuthLogPath() string {
 //     page as outbound traffic tagged 'turbotunnels').
 //
 // It polls with the Docker logs `since` parameter rather than holding a follow
-// stream: polling is resilient to container restarts and request timeouts.
-// Registered as a supervised routine.
+// stream: polling is resilient to container restarts and request timeouts. Each
+// poll starts at the exact timestamp of the last line read, so no line is read
+// twice (a doubled auth failure would bring a ban early). Registered as a
+// supervised routine.
 func StartLogStreamer() {
 	path := AuthLogPath()
 	// Create the file up front so the jail monitor finds it at boot (a jail
@@ -56,15 +58,15 @@ func StartLogStreamer() {
 		log.Printf("turbotunnels: log streamer has no DB, connection logging disabled: %v", err)
 	}
 
-	since := time.Now().Unix()
+	since := time.Now()
 	routines.Register(routines.Spec{
 		Name:        "turbotunnels-log-streamer",
 		Description: "Poll turbotunnels container logs into the jail file + logs table",
 		Interval:    10 * time.Second,
 		Run: func(context.Context) error {
-			next := time.Now().Unix()
-			processLogLines(fetchLogLines(since), path, db)
-			since = next
+			var lines []string
+			lines, since = fetchLogLines(since)
+			processLogLines(lines, path, db)
 			return nil
 		},
 	})
@@ -113,11 +115,6 @@ func insertFailLog(db *database.DB, srcIP, user string) {
 	}
 }
 
-// insertConnLog records one authenticated proxy connection as a 'proxy' log
-// row, so it shows up on the Logs page. The authenticating tunnel username is
-// stored in logs_service (the 'proxy' type already identifies these as
-// turbotunnels). The destination host goes to logs_domain; if it is a literal
-// IP it is also stored as dest_ip so country lookup works.
 // isInternalSource reports whether srcIP is on the internal docker network,
 // where the panel's own health probes (e.g. SOCKS5 tests) originate — so they
 // aren't recorded as real proxy usage. HTTP probes are already excluded by the
@@ -131,6 +128,11 @@ func isInternalSource(srcIP string) bool {
 	return ip != nil && ipnet.Contains(ip)
 }
 
+// insertConnLog records one authenticated proxy connection as a 'proxy' log
+// row, so it shows up on the Logs page. The authenticating tunnel username is
+// stored in logs_service (the 'proxy' type already identifies these as
+// turbotunnels). The destination host goes to logs_domain; if it is a literal
+// IP it is also stored as dest_ip so country lookup works.
 func insertConnLog(db *database.DB, srcIP, user, host, portStr string) {
 	if isInternalSource(srcIP) {
 		return
@@ -151,23 +153,55 @@ func insertConnLog(db *database.DB, srcIP, user, host, portStr string) {
 	}
 }
 
-// fetchLogLines returns container log lines produced since `since` (unix secs).
-func fetchLogLines(since int64) []string {
-	q := "/containers/" + ContainerName + "/logs?stdout=true&stderr=true&since=" + strconv.FormatInt(since, 10)
+// maxLogRead caps one poll's read of the container log.
+const maxLogRead = 512 << 10
+
+// fetchLogLines returns the container log lines written after `after`, and the
+// timestamp of the last one returned (`after` when there is none), which the
+// next poll starts from.
+func fetchLogLines(after time.Time) ([]string, time.Time) {
+	q := fmt.Sprintf("/containers/%s/logs?stdout=true&stderr=true&timestamps=true&since=%d.%09d",
+		ContainerName, after.Unix(), after.Nanosecond())
 	resp, err := helper.DockerRequest("GET", q, nil)
 	if err != nil {
-		return nil
+		return nil, after
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil // container gone/not running — nothing to mirror
+		return nil, after // container gone/not running — nothing to mirror
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxLogRead+1))
+	truncated := len(body) > maxLogRead
+	if truncated {
+		body = body[:maxLogRead]
+	}
+	return newLogLines(demuxDockerLog(body), after, truncated)
+}
 
+// newLogLines splits a timestamped log (each line "<RFC3339Nano> <message>") into the
+// messages written after `after`, and returns the last such timestamp. Docker's `since`
+// includes its boundary, so lines at or before `after` were read by the previous poll. When
+// the read was cut short, the last line may be partial: it is left for the next poll.
+func newLogLines(raw []byte, after time.Time, truncated bool) ([]string, time.Time) {
 	var out []string
-	scanner := bufio.NewScanner(bytes.NewReader(demuxDockerLog(body)))
-	for scanner.Scan() {
-		out = append(out, scanner.Text())
+	last := after
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	if truncated && len(lines) > 0 {
+		lines = lines[:len(lines)-1]
 	}
-	return out
+	for _, line := range lines {
+		stamp, msg, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339Nano, stamp)
+		if err != nil || !ts.After(after) {
+			continue
+		}
+		out = append(out, msg)
+		if ts.After(last) {
+			last = ts
+		}
+	}
+	return out, last
 }

@@ -46,7 +46,7 @@ func proxyHost() string {
 }
 
 // rotateBaseURL is the HTTPS base for the public rotation trigger. Prefer the
-// proxy domain (manage.sh gives it a Traefik /api/restart route + cert), else
+// proxy domain (the panel routes its triggers while a turned-on tunnel has one), else
 // the panel's SSL domain (which already routes /api/ and has a cert), else the
 // server IP.
 func rotateBaseURL() string {

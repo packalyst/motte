@@ -84,10 +84,13 @@ type Webhook struct {
 
 // Tunnel is one managed entry. It may expose forward-proxy Listeners (HTTP and/or
 // SOCKS5) and/or a set of Webhooks. A webhook-only tunnel (no listeners) runs no
-// proxy container and needs no ports or proxy credentials.
+// proxy container and needs no ports or proxy credentials. Nothing of a tunnel is
+// served until it is turned on (Enabled): not its proxy ports, not its rotation
+// link, not its webhooks.
 type Tunnel struct {
 	ID        string     `json:"id"`
 	Name      string     `json:"name"`
+	Enabled   bool       `json:"enabled"` // set only by SetEnabled, never by a config save
 	Listeners []Listener `json:"listeners"`
 	User      string     `json:"user"`
 	Pass      string     `json:"pass"`
@@ -107,6 +110,42 @@ func (t Tunnel) IsDirect() bool {
 // with no listeners is webhook-only.
 func (t Tunnel) HasProxy() bool {
 	return len(t.Listeners) > 0
+}
+
+// hasTrigger reports whether the tunnel has a public trigger: a rotation link or a webhook.
+func (t Tunnel) hasTrigger() bool {
+	if t.RotateKey != "" && t.RotateURL != "" {
+		return true
+	}
+	for _, wh := range t.Webhooks {
+		if len(wh.Keys) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// served returns the tunnels that are turned on: the only ones whose proxy ports, rotation
+// link and webhooks are served.
+func (c Config) served() []Tunnel {
+	out := make([]Tunnel, 0, len(c.Tunnels))
+	for _, t := range c.Tunnels {
+		if t.Enabled {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// servesTriggers reports whether any turned-on tunnel has a public trigger, i.e. whether the
+// proxy domain's trigger route must exist.
+func (c Config) servesTriggers() bool {
+	for _, t := range c.served() {
+		if t.hasTrigger() {
+			return true
+		}
+	}
+	return false
 }
 
 // Webhook size caps, to keep the stored config bounded.
@@ -271,18 +310,26 @@ func SaveConfig(cfg Config) error {
 }
 
 // ValidateConfig checks every tunnel and cross-tunnel invariants. It also
-// rejects listen ports already published by other containers so a tunnel can
-// never collide with (or hijack) another service's port.
+// rejects a turned-on tunnel's listen ports already published by other
+// containers so a tunnel can never collide with (or hijack) another service's
+// port.
 func ValidateConfig(cfg Config) error {
 	external := externalPublishedPorts()
 	seenPort := map[int]bool{}
 	seenName := map[string]bool{}
+	seenID := map[string]bool{}
 
 	for i, t := range cfg.Tunnels {
 		label := t.Name
 		if label == "" {
 			label = fmt.Sprintf("tunnel #%d", i+1)
 		}
+
+		// The ID is what turns a tunnel on or off: it must name exactly one tunnel.
+		if t.ID == "" || seenID[t.ID] {
+			return fmt.Errorf("%s: missing or duplicate tunnel id", label)
+		}
+		seenID[t.ID] = true
 
 		if strings.TrimSpace(t.Name) == "" {
 			return fmt.Errorf("%s: name is required", label)
@@ -316,7 +363,9 @@ func ValidateConfig(cfg Config) error {
 					return fmt.Errorf("%s: port %d is used by more than one listener", label, l.Port)
 				}
 				seenPort[l.Port] = true
-				if svc, taken := external[l.Port]; taken {
+				// Only a turned-on tunnel's ports are published, so only they can collide with
+				// another container; a tunnel that is off can always be saved or turned off.
+				if svc, taken := external[l.Port]; taken && t.Enabled {
 					return fmt.Errorf("%s: port %d is already in use by %s", label, l.Port, svc)
 				}
 				if t.Upstream.IsSet() && (l.UpstreamPort < 1 || l.UpstreamPort > 65535) {
@@ -531,9 +580,9 @@ func (c Config) tunnelsJSON() (string, error) {
 		Tunnels []tunnelOut `json:"tunnels"`
 	}{Tunnels: []tunnelOut{}}
 
-	// Flatten each tunnel's listeners into one per-listen entry — the exact
-	// shape run.py consumes, so the container wiring is unchanged.
-	for _, t := range c.Tunnels {
+	// Flatten each turned-on tunnel's listeners into one per-listen entry — the
+	// exact shape run.py consumes, so the container wiring is unchanged.
+	for _, t := range c.served() {
 		for _, l := range t.Listeners {
 			to := tunnelOut{Port: l.Port, Protocol: l.Proto(), User: t.User, Pass: t.Pass}
 			if t.Upstream.IsSet() {
@@ -551,11 +600,11 @@ func (c Config) tunnelsJSON() (string, error) {
 	return string(blob), err
 }
 
-// listenPorts returns the host ports every tunnel listens on — the set of ports
-// the container must publish and the firewall must allow.
+// listenPorts returns the host ports the turned-on tunnels listen on — the set of
+// ports the container must publish.
 func (c Config) listenPorts() []int {
 	ports := make([]int, 0, len(c.Tunnels))
-	for _, t := range c.Tunnels {
+	for _, t := range c.served() {
 		for _, l := range t.Listeners {
 			ports = append(ports, l.Port)
 		}

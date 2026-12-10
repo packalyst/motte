@@ -12,6 +12,19 @@ import (
 	"api/internal/settings"
 )
 
+// storeConfig gives the test a fresh encrypted settings store holding raw as the tunnel config.
+func storeConfig(t *testing.T, raw string) {
+	t.Helper()
+	t.Setenv("ENCRYPTION_SECRET", strings.Repeat("ab", 32)) // synthetic test key
+	helper.InitEncryption()
+	if _, err := database.Init(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.SetSettingEncrypted(settingKeyConfig, raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // guardCall sends one request for path through h from addr and returns the status.
 func guardCall(h http.HandlerFunc, path, addr string) int {
 	rec := httptest.NewRecorder()
@@ -46,15 +59,8 @@ func TestGuardGroupsIPv6(t *testing.T) {
 
 // A valid key clears the client's wrong guesses, on both doors.
 func TestGuardValidKeyClears(t *testing.T) {
-	t.Setenv("ENCRYPTION_SECRET", strings.Repeat("ab", 32)) // synthetic test key
-	helper.InitEncryption()
-	if _, err := database.Init(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	if err := settings.SetSettingEncrypted(settingKeyConfig, `{"tunnels":[{"name":"t","rotateUrl":"http://127.0.0.1:1/","rotateKey":"good-rotate-key",
-		"webhooks":[{"id":"w","method":"GET","keys":["good-hook-key"],"url":"http://127.0.0.1:1/"}]}]}`); err != nil {
-		t.Fatal(err)
-	}
+	storeConfig(t, `{"tunnels":[{"name":"t","enabled":true,"rotateUrl":"http://127.0.0.1:1/","rotateKey":"good-rotate-key",
+		"webhooks":[{"id":"w","method":"GET","keys":["good-hook-key"],"url":"http://127.0.0.1:1/"}]}]}`)
 	s := &Service{}
 	for i, door := range []struct {
 		h          http.HandlerFunc
@@ -78,14 +84,7 @@ func TestGuardValidKeyClears(t *testing.T) {
 // A rotate key fires at most once per interval; a webhook's interval is given back when its
 // forward failed.
 func TestThrottles(t *testing.T) {
-	t.Setenv("ENCRYPTION_SECRET", strings.Repeat("ab", 32)) // synthetic test key
-	helper.InitEncryption()
-	if _, err := database.Init(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	if err := settings.SetSettingEncrypted(settingKeyConfig, `{"tunnels":[{"name":"t","rotateUrl":"http://127.0.0.1:1/","rotateKey":"throttled-key"}]}`); err != nil {
-		t.Fatal(err)
-	}
+	storeConfig(t, `{"tunnels":[{"name":"t","enabled":true,"rotateUrl":"http://127.0.0.1:1/","rotateKey":"throttled-key"}]}`)
 	s := &Service{}
 	if c := guardCall(s.handleRotate, "/api/restart/throttled-key", "192.0.2.50:1000"); c == http.StatusTooManyRequests {
 		t.Fatal("first rotation throttled")
@@ -109,14 +108,7 @@ func TestThrottles(t *testing.T) {
 
 // A request that fails on the panel's side (unreadable config) isn't counted as a wrong guess.
 func TestGuardConfigErrorNotCounted(t *testing.T) {
-	t.Setenv("ENCRYPTION_SECRET", strings.Repeat("ab", 32)) // synthetic test key
-	helper.InitEncryption()
-	if _, err := database.Init(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	if err := settings.SetSettingEncrypted(settingKeyConfig, `not json`); err != nil {
-		t.Fatal(err)
-	}
+	storeConfig(t, `not json`)
 	s := &Service{}
 	for n := 0; n <= rotateFailThreshold(); n++ {
 		if c := guardCall(s.handleRotate, "/api/restart/any", "192.0.2.52:1000"); c != http.StatusInternalServerError {

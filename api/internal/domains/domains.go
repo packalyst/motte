@@ -194,7 +194,7 @@ type DomainRoute struct {
 // New creates a new domains service
 func New() *Service {
 	svc := &Service{
-		traefikConfigDir: helper.GetEnvOptional("TRAEFIK_CONFIG", "/traefik/dynamic"),
+		traefikConfigDir: helper.TraefikConfigDir(),
 		vpnIP:            vpnDNSTarget(),
 		publicIP:         helper.GetEnvOptional("SERVER_IP", "127.0.0.1"), // Public IP (for reference)
 	}
@@ -205,7 +205,7 @@ func New() *Service {
 // ApplyRoutes generates Traefik config and syncs AdGuard DNS (exported for use by other packages)
 func ApplyRoutes() error {
 	defer RoutesApplied()
-	traefikConfigDir := helper.GetEnvOptional("TRAEFIK_CONFIG", "/traefik/dynamic")
+	traefikConfigDir := helper.TraefikConfigDir()
 	vpnIP := vpnDNSTarget()
 
 	db, err := database.GetDB()
